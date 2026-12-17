@@ -311,6 +311,17 @@ That means a seat can survive a session you have forgotten about. `anode status`
 
 ## 5. Tell the agent how to use it
 
+For desktop work the MCP server recommends acquiring the lease directly. This saves one tool
+call and its response per acquisition. In ten three-client trials per mode on a running
+v0.11.5 seat, all 60 local ping jobs succeeded. Median group times were 17.86 seconds
+directly and 17.91 seconds with a status check. Token savings depend on the client and
+response size. The benchmark did not measure tokens or cold starts.
+
+To request a check first, set `ANODE_STATUS_FIRST=1` in the MCP server environment and
+restart the connection. Unset it or set it to `0` to restore direct acquisition.
+This changes guidance only. Clients choose which tools to call. The display test still
+checks the current display. Use `seat_status` alone when startup is unwanted.
+
 The tool descriptions carry a lot, but a few lines in your project instructions save a round trip.
 Put this in `CLAUDE.md` for Claude Code, or `AGENTS.md` for Codex:
 
@@ -321,7 +332,7 @@ The `anode` MCP server gives you a seat: a second Windows session with its own s
 keyboard focus. Apps share the user's profile. Virtual gamepads stay in the seat only when HidHide is
 installed; otherwise they are machine-wide.
 
-- Call `seat_status` first; it never starts anything. Before desktop work, call
+- Use `seat_status` for diagnostics or when requested. For desktop work, call
   `seat_lease {action: "acquire"}`; it starts a hidden seat if needed and waits in line while
   another agent works. Desktop tools take a free desktop themselves, and each desktop action
   keeps the lease; renew only across pauses longer than 120 seconds. Release after fixture

@@ -181,6 +181,16 @@ internal static class McpChecks
     {
         Require(Encoding.UTF8.GetByteCount(AgentGuide.Instructions) <= 2048 && AgentGuide.Instructions.Contains("seat_lease"),
             "server instructions exceed 2 KB or omit the lease workflow");
+        bool statusFirst = Environment.GetEnvironmentVariable("ANODE_STATUS_FIRST") == "1";
+        Require(AgentGuide.Instructions.Contains(statusFirst ? "seat_status first" : "go directly to seat_lease")
+            && AgentGuide.Text.StartsWith("This server requests a seat_status", StringComparison.Ordinal) == statusFirst,
+            "server instructions and desktop guide disagree with ANODE_STATUS_FIRST");
+        foreach (string name in new[] { "desktop_test", "android_test", "display_test" })
+        {
+            string workflow = AgentGuide.Prompt(name)!["messages"]![0]!["content"]!["text"]!.GetValue<string>();
+            Require(workflow.Contains("Call seat_status") == (statusFirst || name == "display_test"),
+                $"{name} uses the wrong status check policy");
+        }
         var definitions = Tools.Definitions().OfType<JsonObject>().ToArray();
         var texts = new List<string>
         {
