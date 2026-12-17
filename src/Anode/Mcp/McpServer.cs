@@ -150,6 +150,38 @@ internal sealed class McpServer : IDisposable
     /// <summary>How long a call waits for an existing daemon's pipe before treating Anode as stopped.</summary>
     internal int ConnectTimeoutMs { get; init; } = 1000;
 
+    // A shared stdio transport can serve multiple Codex threads. A waiter must never
+    // occupy the queue or daemon pipe needed by the owner to release its lease.
+    private readonly Dictionary<string, (McpServer Server, McpSession.ThreadTools Tools)> _threads = new();
+
+    internal McpSession.ThreadTools ForThread(string thread)
+    {
+        if (!_threads.TryGetValue(thread, out var entry))
+        {
+            // Retain identities for job ownership, but avoid exhausting Windows pipe
+            // instances in long-lived clients that cycle through many short threads.
+            if (_threads.Count >= 64)
+            {
+                foreach (var idle in _threads.Values)
+                {
+                    if (idle.Tools.Gate.CurrentCount == 0 || idle.Server.HoldsLease || idle.Server._daemon is null) continue;
+                    idle.Server._daemon.Dispose();
+                    idle.Server._daemon = null;
+                    break;
+                }
+            }
+            string? id = _ephemeral ? null : "t_" + Convert.ToHexString(
+                System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(_agentId + "\0" + thread)));
+            var server = new McpServer(_controlPipe, _launchDaemon, _blockingSummary, id)
+                { ScreenshotFolderOverride = ScreenshotFolderOverride };
+            entry = (server, new McpSession.ThreadTools(server.CallAsync));
+            _threads.Add(thread, entry);
+        }
+        entry.Server._protocol = _protocol;
+        entry.Server._agentName = _agentName;
+        return entry.Tools;
+    }
+
     public static async Task<int> Run(string? agentId = null)
     {
         Log.SetRole("mcp");
@@ -157,12 +189,17 @@ internal sealed class McpServer : IDisposable
         using var server = new McpServer(agentId: agentId);
         using var stdin = new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(false));
         using var stdout = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false)) { AutoFlush = true };
-        try { await new McpSession(server.CallAsync, server.Initialized).RunAsync(stdin, stdout).ConfigureAwait(false); }
+        try
+        {
+            var session = new McpSession(server.CallAsync, server.Initialized) { ResolveThread = server.ForThread };
+            await session.RunAsync(stdin, stdout).ConfigureAwait(false);
+        }
         finally
         {
             // Nothing can resume a generated identity, so its lease would only keep other agents
             // waiting until it expired. A stable ANODE_AGENT_ID keeps it for a restarted session.
-            if (server._ephemeral) await server.ReleaseAsync().ConfigureAwait(false);
+            if (server._ephemeral)
+                await Task.WhenAll(server._threads.Values.Select(t => t.Server.ReleaseAsync()).Append(server.ReleaseAsync())).ConfigureAwait(false);
             Log.Info("MCP server stopped");
         }
         return 0;
@@ -580,5 +617,9 @@ internal sealed class McpServer : IDisposable
 
     private static JsonObject TextResult(string text, bool isError = false) => McpSession.TextResult(text, isError);
 
-    public void Dispose() => _daemon?.Dispose();
+    public void Dispose()
+    {
+        foreach (var entry in _threads.Values) entry.Server.Dispose();
+        _daemon?.Dispose();
+    }
 }

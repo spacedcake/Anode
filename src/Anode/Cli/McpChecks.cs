@@ -1010,8 +1010,65 @@ internal static class McpChecks
         return "Stop reaches a busy daemon on a separate pipe; subsequent tools reconnect";
     }
 
+    private static async Task SharedTransport()
+    {
+        string pipe = PipeName();
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var released = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        string? owner = null;
+        using var daemon = new JsonPipeServer(pipe, async request =>
+        {
+            string? agent = request.Str("agentId");
+            if (request.Str("action") == "release")
+            {
+                if (agent == owner && request.Str("leaseToken") == "owner-token") released.TrySetResult();
+                return JsonLine.Ok(new JsonObject());
+            }
+            if (owner is null) owner = agent;
+            else if (agent != owner && request.Str("leaseToken") is null)
+            {
+                waiting.TrySetResult();
+                await released.Task.WaitAsync(TimeSpan.FromSeconds(4));
+            }
+            return JsonLine.Ok(new JsonObject { ["leaseToken"] = agent == owner ? "owner-token" : "other-token" });
+        });
+        daemon.Start();
+        using var backend = Isolated(pipe);
+        var session = new McpSession(backend.CallAsync) { ResolveThread = backend.ForThread };
+        using var input = new Input();
+        using var output = new Output();
+        Task running = session.RunAsync(input, output);
+        void Send(int id, string thread, string action)
+        {
+            var args = Tool("seat_lease", new JsonObject { ["action"] = action });
+            args["_meta"] = new JsonObject { ["threadId"] = thread };
+            input.Send(Request(id, "tools/call", args));
+        }
+        try
+        {
+            Send(1, "owner", "acquire");
+            Require((await output.Next()).Obj("result")?.Bool("isError") != true, "owner could not acquire");
+            Send(2, "other", "release");
+            Require((await output.Next()).Obj("result")?.Bool("isError") == true && !released.Task.IsCompleted,
+                "another thread released the owner's lease");
+            Send(3, "other", "acquire");
+            await waiting.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            Send(4, "owner", "release");
+            await released.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            for (int i = 0; i < 2; i++)
+                Require((await output.Next()).Obj("result")?.Bool("isError") != true, "lease handoff failed");
+        }
+        finally
+        {
+            released.TrySetResult();
+            input.Complete();
+            await running.WaitAsync(TimeSpan.FromSeconds(3));
+        }
+    }
+
     public static async Task<string> OrderedCommands()
     {
+        await SharedTransport();
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var seen = new ConcurrentQueue<string>();

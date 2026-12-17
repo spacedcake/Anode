@@ -445,6 +445,13 @@ except `anode_guide` maps to exactly one `op`, so there is no second implementat
 
 There are 41 tools. MCP assigns an agent ID (or uses `ANODE_AGENT_ID` from its environment),
 remembers the token returned by `seat_lease` acquire or renew, and supplies both on desktop calls.
+On a shared MCP connection, each distinct `params._meta.threadId` gets its own agent ID,
+lease token, daemon pipe and ordered command queue. Codex's nested
+`x-codex-turn-metadata.thread_id` is also accepted. A waiting thread cannot block the
+owner's release. With a configured stable ID, the thread ID scopes restart recovery.
+Clients must send a consistent thread ID on every call. Calls without one share the original
+connection identity. These client-supplied labels coordinate cooperative callers and do
+not authenticate them. Stop still affects the whole seat.
 `anode_guide` returns the embedded operating guide without a daemon, setup or waiting behind long
 tool calls.
 

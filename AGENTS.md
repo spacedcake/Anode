@@ -64,7 +64,7 @@ through UAC; do not treat a missing setup as a failed build.
 - Keep MCP stdout exclusively newline-delimited JSON. Diagnostics go to the log
   or stderr. MCP tool discovery must work without machine setup or a live seat.
 - Keep protocol processing independent of long tool calls. Ordinary tools execute
-  in order; Stop uses a separate daemon connection and cancels outstanding work.
+  in order per thread. Stop uses a separate daemon connection and cancels outstanding work.
   Validate arguments before any daemon startup or action. Test MCP scheduling
   with injected handlers and private pipes, without creating a real seat.
 - Pipe deadlines include queue time. Never replay a timed-out input command:

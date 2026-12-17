@@ -13,6 +13,13 @@ internal sealed class McpSession
     private readonly Func<string, JsonObject, CancellationToken, Task<JsonObject>> _call;
     private readonly Action<string?, string>? _initialized;
     private readonly SemaphoreSlim _tools = new(1, 1);
+    // Resolve the handler and its queue together, on the stdin loop, before dispatch.
+    internal delegate Task<JsonObject> ToolCall(string name, JsonObject args, CancellationToken cancel);
+    internal sealed record ThreadTools(ToolCall Call)
+    {
+        public SemaphoreSlim Gate { get; } = new(1, 1);
+    }
+    internal Func<string, ThreadTools>? ResolveThread { get; init; }
     private readonly SemaphoreSlim _output = new(1, 1);
     private readonly ConcurrentDictionary<string, Pending> _pending = new();
     private (string? Name, string Protocol)? _identity;
@@ -152,6 +159,14 @@ internal sealed class McpSession
                             response = Result(id, TextResult("The seat is stopping. Wait for seat_stop to finish before issuing another command.", true));
                             break;
                         }
+                        var meta = parameters.Obj("_meta");
+                        var threadNode = meta?["threadId"] ?? meta?.Obj("x-codex-turn-metadata")?["thread_id"];
+                        string? thread = String(threadNode);
+                        if (threadNode is not null && (string.IsNullOrWhiteSpace(thread) || thread.Length > 256))
+                        {
+                            response = Error(id, -32602, "Invalid threadId.");
+                            break;
+                        }
                         var pending = new Pending { IsStop = name == "seat_stop", Modern = modern };
                         string requestKey = id.ToJsonString();
                         if (!_pending.TryAdd(requestKey, pending))
@@ -162,7 +177,7 @@ internal sealed class McpSession
                         }
                         if (pending.IsStop)
                             foreach (var other in _pending.Values.Where(p => !p.IsStop)) Cancel(other, suppressResponse: false);
-                        work.Add(RunToolAsync(output, id, requestKey, name, arguments, pending));
+                        work.Add(RunToolAsync(output, id, requestKey, name, arguments, pending, thread));
                         break;
                     default:
                         response = Error(id, -32601, $"Method '{method}' is not implemented.");
@@ -179,22 +194,25 @@ internal sealed class McpSession
         }
     }
 
-    private async Task RunToolAsync(TextWriter output, JsonNode id, string key, string name, JsonObject args, Pending pending)
+    private async Task RunToolAsync(TextWriter output, JsonNode id, string key, string name, JsonObject args, Pending pending, string? thread)
     {
         Task Reply(JsonObject value) => WriteAsync(output, Result(id, value), pending.Modern ? "tools/call" : null);
-        bool entered = false;
+        SemaphoreSlim? entered = null;
         try
         {
+            var tools = thread is null ? null : ResolveThread?.Invoke(thread);
             if (!pending.IsStop)
             {
-                await _tools.WaitAsync(pending.Cancellation.Token).ConfigureAwait(false);
-                entered = true;
+                var gate = tools?.Gate ?? _tools;
+                await gate.WaitAsync(pending.Cancellation.Token).ConfigureAwait(false);
+                entered = gate;
             }
             // Keep synchronous readiness checks and Task Scheduler COM calls off the
             // stdin loop, which must remain able to read Stop and cancellation.
             await Task.Yield();
             pending.Cancellation.Token.ThrowIfCancellationRequested();
-            var result = await _call(name, args, pending.Cancellation.Token).ConfigureAwait(false);
+            var result = await (tools is null ? _call(name, args, pending.Cancellation.Token)
+                : tools.Call(name, args, pending.Cancellation.Token)).ConfigureAwait(false);
             // A handler may retain or reuse its result. Only the reply owns the envelope fields.
             if (!pending.SuppressResponse) await Reply((JsonObject)result.DeepClone()).ConfigureAwait(false);
         }
@@ -218,7 +236,7 @@ internal sealed class McpSession
         }
         finally
         {
-            if (entered) _tools.Release();
+            entered?.Release();
             _pending.TryRemove(key, out _);
             lock (pending) pending.Cancellation.Dispose();
         }
